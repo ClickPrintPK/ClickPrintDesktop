@@ -11,14 +11,12 @@ const { textOf, createOrderCore } = require("./whatsappOrders");
 const { createMenuFlow } = require("./whatsappMenuFlow");
 const { createChatFlow } = require("./whatsappChatFlow");
 const { createExcludedContacts } = require("./whatsappContacts");
-const { createWelcome } = require("./whatsappWelcome");
 const { createChatHelp } = require("./whatsappChatHelp");
 const { createJobNotifications } = require("./whatsappJobNotifications");
 const { createWhatsAppJobs } = require("./whatsappJobs");
 const { createWhatsAppOutbox } = require("./whatsappOutbox");
 const { detectLanguage } = require("./whatsappChatFlow");
 const connectivity = require("./connectivity");
-const { getAuth } = require("./state");
 
 // The shop's linked WhatsApp account, driven by Baileys. One socket per app
 // (the single-instance lock in main.js guarantees that), scoped to the selected
@@ -64,16 +62,12 @@ const orders = createOrderCore({
 	loadExpired: () => store.get("whatsappExpiredDrafts") || {},
 	saveExpired: (map) => store.set("whatsappExpiredDrafts", map),
 });
-const welcome = createWelcome(orders, api, (shopId) => {
-	const auth = getAuth();
-	return auth.shopId === shopId ? auth.shopName : null;
-});
-const chatHelp = createChatHelp(orders, welcome);
+const chatHelp = createChatHelp(orders);
 
 // The ordering flows being tried out, by the name the settings store. Each has
 // addFile(shopId, customer, file, name, { morePending }) and handleText(shopId,
 // customer, text), both resolving the reply (a text, or an array of texts sent
-// as separate messages) or null; the chat flow also has
+// as separate messages) or null; both flows also have
 // flush() for a held-back "files received" reply. Removing a flow: delete its
 // file and its entry here (and its option in WhatsAppSettings.jsx).
 const FLOWS = {
@@ -90,6 +84,10 @@ const _chatQueues = new Map();
 // Files per chat queued but not yet being handled, so a flow can answer a burst
 // of files (an album) once instead of per file.
 const _pendingMedia = new Map();
+// WhatsApp may deliver a multi-file send across several upsert events. Wait
+// for uploads to finish and a short quiet period before acknowledging them.
+const FILE_REPLY_DELAY_MS = 1500;
+const _fileReplies = new Map();
 
 // state: "idle" | "connecting" | "qr" | "open" | "reconnecting" | "logged_out"
 // enabled: false while the operator has paused message handling (see setEnabled).
@@ -354,12 +352,12 @@ function _flowFor(shopId, customer) {
 	return FLOWS[orders.flowOf(shopId, customer.number)] || FLOWS[flowSetting(shopId)];
 }
 
-async function _chatSession(shopId, msg, kind, text = "") {
+async function _instructions(shopId, msg, text) {
 	const customer = await _customerOf(_sock, msg);
 	if (!await _canHandle(_sock, shopId, msg)) return true;
 	orders.expire(orders.keyOf(shopId, customer.number));
 	if (_flowFor(shopId, customer) !== FLOWS.chat) return false;
-	const result = await chatHelp.receive(shopId, customer, { kind, text, messageId: msg.key?.id }, async (reply) => {
+	const result = await chatHelp.receive(shopId, customer, { text }, async (reply) => {
 		if (!await _canHandle(_sock, shopId, msg)) return false;
 		const sent = await _reply(shopId, msg, reply);
 		if (sent) _markRead(_sock, msg);
@@ -393,6 +391,7 @@ async function _onMessagesUpsert(sock, shopId, { type, messages }) {
 		const msg = content === original.message ? original : { ...original, message: content };
 		const jid = msg.key.remoteJid;
 		if (mediaOf(msg)) {
+			_cancelFileReply(jid);
 			_pendingMedia.set(jid, (_pendingMedia.get(jid) || 0) + 1);
 			_enqueue(jid, () => _onMedia(sock, shopId, msg));
 			continue;
@@ -435,6 +434,47 @@ function _enqueue(jid, task) {
 	next.then(() => {
 		if (_chatQueues.get(jid) === next) _chatQueues.delete(jid);
 	});
+}
+
+function _cancelFileReply(jid) {
+	const pending = _fileReplies.get(jid);
+	if (pending) clearTimeout(pending.timer);
+	_fileReplies.delete(jid);
+}
+
+async function _flushFileReply(shopId, msg, { force = false } = {}) {
+	const jid = msg.key.remoteJid;
+	const pending = _fileReplies.get(jid);
+	// Prefer quoting the last document when a text ends the batch early.
+	const source = pending?.msg || msg;
+	if (!await _canHandle(_sock, shopId, source)) {
+		if (_fileReplies.get(jid) === pending) _cancelFileReply(jid);
+		return;
+	}
+	const customer = await _customerOf(_sock, source);
+	// Contact lookups await WhatsApp too; include files that arrived meanwhile.
+	if (!force && (_pendingMedia.has(jid) || _fileReplies.get(jid) !== pending)) return;
+	_cancelFileReply(jid);
+	orders.expire(orders.keyOf(shopId, customer.number));
+	const reply = _flowFor(shopId, customer).flush?.(shopId, customer);
+	if (reply) await _reply(shopId, source, reply);
+}
+
+function _scheduleFileReply(shopId, msg) {
+	const jid = msg.key.remoteJid;
+	_cancelFileReply(jid);
+	if (_pendingMedia.has(jid)) return;
+	const pending = { msg, timer: null };
+	_fileReplies.set(jid, pending);
+	pending.timer = setTimeout(() => {
+		_enqueue(jid, async () => {
+			// A new file can arrive after the timer fires but before this queued
+			// task runs. Only the latest timer may acknowledge the batch.
+			if (_fileReplies.get(jid) !== pending || _pendingMedia.has(jid)) return;
+			await _flushFileReply(shopId, msg);
+		});
+	}, FILE_REPLY_DELAY_MS);
+	pending.timer.unref?.();
 }
 
 // ── Inbound work that outlives an outage ──────────────────────────────────────
@@ -564,7 +604,10 @@ async function _runInbound(shopId, item, msg = _liteMsg(item)) {
 		// A bug, not an outage: replaying it would only repeat whatever it
 		// already sent before failing.
 		console.error(`[WA] handling ${item.kind} ${item.id} from ${item.jid} failed — dropping it:`, error);
-		if (item.kind === "media") _mediaDone(item.jid);
+		if (item.kind === "media") {
+			_mediaDone(item.jid);
+			_scheduleFileReply(shopId, msg);
+		}
 		_removeInbound(shopId, item.id);
 	} finally {
 		_activeInbound.delete(item.id);
@@ -586,7 +629,6 @@ async function _onMedia(sock, shopId, msg) {
 	const jid = msg.key.remoteJid;
 	// The operator may exclude this contact while the message waits in its queue.
 	if (!await _canHandle(sock, shopId, msg)) return _mediaDone(jid);
-	if (await _chatSession(shopId, msg, "media")) return _mediaDone(jid);
 	_markRead(sock, msg);
 
 	const media = await _downloadMedia(sock, shopId, msg);
@@ -594,10 +636,7 @@ async function _onMedia(sock, shopId, msg) {
 		_mediaDone(jid);
 		// This file failed (the customer was told); earlier ones may still be
 		// waiting for their "received" reply.
-		const customer = await _customerOf(sock, msg);
-		const flow = _flowFor(shopId, customer);
-		const held = !_pendingMedia.has(jid) && flow.flush ? flow.flush(shopId, customer) : null;
-		if (held) await _reply(shopId, msg, held);
+		_scheduleFileReply(shopId, msg);
 		return;
 	}
 	const item = { id: msg.key.id || `${Date.now()}`, kind: "media", jid, key: msg.key, pushName: msg.pushName, media, at: Date.now() };
@@ -621,6 +660,7 @@ async function _handleUpload(sock, shopId, msg, item) {
 	if (!fs.existsSync(filePath)) {
 		console.error(`[WA] ${name}: the downloaded copy is gone — dropping it`);
 		_mediaDone(jid);
+		_scheduleFileReply(shopId, msg);
 		return true;
 	}
 	const result = await api.uploadFile(filePath, { filename: name, filetype: mimetype });
@@ -634,26 +674,23 @@ async function _handleUpload(sock, shopId, msg, item) {
 	const key = orders.keyOf(shopId, customer.number);
 	orders.expire(key);
 	const flow = _flowFor(shopId, customer);
-	// Also covers saved uploads replayed after a restart.
-	if (flow === FLOWS.chat && await _chatSession(shopId, msg, "media")) return true;
 	if (!result.success) {
 		await _reply(shopId, msg, uploadErrorReply(name, result));
-		const held = !_pendingMedia.has(jid) && flow.flush ? flow.flush(shopId, customer) : null;
-		if (held) await _reply(shopId, msg, held);
+		_scheduleFileReply(shopId, msg);
 		return true;
 	}
-	// Checked after the upload: files arriving meanwhile are part of the burst.
-	const morePending = _pendingMedia.has(jid);
 	jobCommands.clear(shopId, customer.number);
-	if (flow === FLOWS.menu) orders.touchSession(key);
-	const reply = await flow.addFile(shopId, customer, result.data, name, { morePending, messageId: item.key?.id });
+	// Save every file now; the shared timer flushes one settings prompt for the
+	// batch. Errors and payment-proof replies still return immediately.
+	const reply = await flow.addFile(shopId, customer, result.data, name, { morePending: true, messageId: item.key?.id });
 	if (reply) await _reply(shopId, msg, reply);
+	_scheduleFileReply(shopId, msg);
 	return true;
 }
 
 async function _onText(sock, shopId, msg, text) {
 	if (!await _canHandle(sock, shopId, msg)) return;
-	if (await _chatSession(shopId, msg, "text", text)) return;
+	if (await _instructions(shopId, msg, text)) return;
 	const item = {
 		id: msg.key.id || `${Date.now()}`,
 		kind: "text",
@@ -674,19 +711,10 @@ async function _handleText(sock, shopId, msg, text, quotedMessageId) {
 	const key = orders.keyOf(shopId, customer.number);
 	orders.expire(key);
 	const flow = _flowFor(shopId, customer);
-	if (flow === FLOWS.chat && await _chatSession(shopId, msg, "text", text)) return;
-	if (flow === FLOWS.menu) orders.touchSession(key);
-	const greeting = flow === FLOWS.menu ? await welcome.message(shopId, customer, text, "Bot") : null;
-	if (greeting) {
-		// The welcome must not wait for the current-jobs request to finish.
-		if (!await _reply(shopId, msg, greeting)) return;
-		welcome.sent(shopId, customer, "Bot");
-		_markRead(sock, msg);
-		if (flow === FLOWS.menu && !orders.getEntry(key)) {
-			const menu = await flow.homeMenu(shopId, customer, { greeting: true, canHandle: () => _canHandle(sock, shopId, msg) });
-			if (menu && !await _reply(shopId, msg, menu)) return;
-		}
-	}
+	if (await _instructions(shopId, msg, text)) return;
+	// Text commands are a batch boundary, so settings/confirmation cannot
+	// overtake the prompt for the documents already added to the draft.
+	await _flushFileReply(shopId, msg, { force: true });
 	if (!await _canHandle(sock, shopId, msg)) return;
 	const jobReply = await jobCommands.handleText(shopId, customer, text, {
 		hasDraft: !!orders.getEntry(key),
@@ -704,9 +732,6 @@ async function _handleText(sock, shopId, msg, text, quotedMessageId) {
 		if (jobReply.selection && !sent) jobCommands.clear(shopId, customer.number);
 		return;
 	}
-	// A numbered-menu welcome already shows the next actions. A job query in
-	// that same message is handled above instead of being swallowed.
-	if (greeting && !orders.getEntry(key)) return;
 	if (orders.flowOf(shopId, customer.number) === "menu") orders.prepare(key);
 	const reply = await flow.handleText(shopId, customer, text, { quotedMessageId, canHandle: () => _canHandle(sock, shopId, msg) });
 	if (!reply) return; // ordinary chat: left unread for the shop
@@ -938,6 +963,7 @@ function onOnline() {
 
 // Closes the socket without touching the credentials.
 function _teardown() {
+	for (const jid of _fileReplies.keys()) _cancelFileReply(jid);
 	clearInterval(_draftTimer);
 	_draftTimer = null;
 	clearTimeout(_retryTimer);

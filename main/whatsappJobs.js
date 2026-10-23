@@ -1,5 +1,6 @@
 const { detectLanguage } = require("./whatsappChatFlow");
 const { removalOf, removalCommandOf } = require("./whatsappChatCommands");
+const { code } = require("./whatsappSettings");
 
 const STORE_KEY = "whatsappJobSelections";
 const SELECTION_MS = 10 * 60 * 1000;
@@ -178,7 +179,7 @@ function createWhatsAppJobs({ api, store, withStatuses = (jobs) => jobs, cancelJ
 	}
 	function documentNames(job, t) {
 		const names = documentNameList(job);
-		return names.length ? names.map((name, i) => name ? `\`${name}\`` : t.unnamedDocument(i + 1)).join(", ") : t.unavailable;
+		return names.length ? names.map((name, i) => name ? code(name) : t.unnamedDocument(i + 1)).join(", ") : t.unavailable;
 	}
 	function targetOf(job) {
 		return { id: job._id, names: documentNameList(job).filter(Boolean) };

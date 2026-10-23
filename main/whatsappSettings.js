@@ -19,9 +19,12 @@ const DEFAULT_SETTINGS = {
 // The backend's limit for numberOfCopies.
 const MAX_COPIES = 100;
 
-// A filename as inline code, so WhatsApp shows it monospaced.
+// Format filenames for customer messages only. Keep the stored name intact for
+// uploads, inference and matching; hide its final extension and surrounding space.
 function code(name) {
-	return `\`${String(name).replace(/`/g, "'")}\``;
+	const trimmed = String(name).trim();
+	const displayName = trimmed.replace(/\.[a-z][a-z0-9]*$/i, "").trim() || trimmed;
+	return `\`${displayName.replace(/`/g, "'")}\``;
 }
 
 // Menu numbers as keycap emojis: 1️⃣ … 9️⃣, 🔟, then plain digits.
@@ -227,8 +230,8 @@ function filePrompt(files, selected) {
 	return `Which file's settings do you want to change?\n${lines.join("\n")}\n\nReply with a number, or *0* to go back.`;
 }
 
-// One line per file for the order summary: size, color and sides always, then
-// whatever differs from the defaults.
+// One block per file: filename, then its settings in parentheses on a new line.
+// Size, color and sides always appear, followed by non-default settings.
 function fileSummary(file) {
 	const s = file.settings;
 	const parts = [s.pageType, s.color ? "Color" : "Black & white", isDouble(file) ? "Double-sided" : "Single-sided"];
@@ -236,7 +239,7 @@ function fileSummary(file) {
 	if (s.pageSelection) parts.push(`pages ${s.pageSelection}`);
 	if (s.pagesPerSheet > 1) parts.push(`${s.pagesPerSheet} pages per sheet`);
 	if (s.orientation === "landscape") parts.push("Landscape");
-	return `${code(file.name)}: ${parts.join(", ")}`;
+	return `${code(file.name)}\n(${parts.join(", ")})`;
 }
 
 module.exports = {

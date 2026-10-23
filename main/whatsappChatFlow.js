@@ -13,7 +13,7 @@
 //
 // LLM calls are kept to messages that need one: file receipts, keywords
 // (confirm / cancel / yes-words), thanks and emoji never reach it, and
-// the shared incoming handler sends the first-message welcome without an LLM call.
+// instructions are handled locally, and every file acknowledgement includes the help hint.
 //
 // Its draft entries (see whatsappOrders.js) look like:
 //   { flow: "chat", draftId, customer,
@@ -37,6 +37,7 @@
 const { DEFAULT_SETTINGS, MAX_COPIES, autoDuplex, code } = require("./whatsappSettings");
 const { normalize, rupees } = require("./whatsappOrders");
 const { removalOf, pickupQuestion, paymentAnswer } = require("./whatsappChatCommands");
+const { INSTRUCTIONS_HINT } = require("./whatsappInstructions");
 
 const FLOW = "chat";
 const HISTORY_TURNS = 6;
@@ -110,7 +111,6 @@ const placedText = (heading, codeLine, totalLine) => [heading, "", ...[codeLine,
 
 const T = {
 	en: {
-		welcome: (shop, assistant = "AI") => `I am ClickPrint ${assistant} of *${shop}*, send a document to continue.`,
 		expired: "Your previous draft expired after 10 minutes of inactivity. Its files are no longer in your order. Send a document to start a new order.",
 		expiredAdded: "Your previous draft expired after 10 minutes of inactivity. This document starts a new order.",
 		pickup: "Collect at the shop counter.",
@@ -128,11 +128,18 @@ const T = {
 		copies: (n) => plural(n, "copy", "copies"),
 		page: (p) => `page ${p}`, pages: (p) => `pages ${p}`, only: "only",
 		flip: (edge) => `flip on ${edge} edge`,
-		received: (one) =>
-			`Print settings for ${one ? "this file" : "these files"}?\n` +
+		received: (count) =>
+			`Print settings for ${count > 1 ? `these ${count} files` : "this file"}?\n` +
 			"Default is *A4, black & white, double-sided*\n" +
 			"Reply with your print settings, or *confirm* to use the default.",
 		done: "Done ✅", yourOrder: "Your order:",
+		settingsDone: (actions) => `Done, ${actions.join("; ")} ✅`,
+		applied: (settings, target) => `Applied ${settings} to ${target}`,
+		allDocuments: "all documents", thisDocument: "this document",
+		document: (n) => `document ${n}`,
+		pagesOf: (pages, document) => `${pages} of ${document}`,
+		pagesUpdated: (target) => `Updated page selection for ${target}`,
+		commentsAdded: "Added your print instructions",
 		total: (t) => `*Total: ${rupees(t)}*`,
 		confirmHint: "Reply *confirm* to place your order.",
 		placed: (codeText, total) =>
@@ -161,7 +168,6 @@ const T = {
 		gone: "Sorry, I couldn't find your order anymore. Please send your files again.",
 	},
 	roman_urdu: {
-		welcome: (shop, assistant = "AI") => `Main *${shop}* ka ClickPrint ${assistant} hoon, aage barhne ke liye document bhejen.`,
 		expired: "10 minute koi activity na hone par aap ka pichla draft expire ho gaya. Purani files ab order mein nahi hain. Naya order shuru karne ke liye document bhejen.",
 		expiredAdded: "10 minute koi activity na hone par pichla draft expire ho gaya. Is document se naya order shuru hua hai.",
 		pickup: "Shop counter se collect karen.",
@@ -179,11 +185,18 @@ const T = {
 		copies: (n) => plural(n, "copy", "copies"),
 		page: (p) => `page ${p}`, pages: (p) => `pages ${p}`, only: "sirf",
 		flip: (edge) => `${edge} edge se flip`,
-		received: (one) =>
-			`${one ? "Is file" : "In files"} ki print settings?\n` +
+		received: (count) =>
+			`${count > 1 ? `In ${count} files` : "Is file"} ki print settings?\n` +
 			"Default hai *A4, black & white, double side*\n" +
 			"Apni print settings likhen, ya default ke liye *confirm* likhen.",
 		done: "Theek hai ✅", yourOrder: "Aap ka order:",
+		settingsDone: (actions) => `Theek hai, ${actions.join("; ")} ✅`,
+		applied: (settings, target) => `${target} par ${settings} apply kar diya`,
+		allDocuments: "sab documents", thisDocument: "is document",
+		document: (n) => `document ${n}`,
+		pagesOf: (pages, document) => `${document} ke ${pages}`,
+		pagesUpdated: (target) => `${target} ke pages update kar diye`,
+		commentsAdded: "Aap ki print instructions add kar di hain",
 		total: (t) => `*Total: ${rupees(t)}*`,
 		confirmHint: "Order dene ke liye *confirm* likhen.",
 		placed: (codeText, total) =>
@@ -212,7 +225,6 @@ const T = {
 		gone: "Maaf kijiye, aap ka order nahi mila. Files dobara bhejen.",
 	},
 	urdu: {
-		welcome: (shop, assistant = "AI") => `میں *${shop}* کا ClickPrint ${assistant} ہوں، آگے بڑھنے کے لیے دستاویز بھیجیں۔`,
 		expired: "10 منٹ کوئی سرگرمی نہ ہونے پر آپ کا پچھلا ڈرافٹ ختم ہو گیا۔ پرانی فائلیں اب آرڈر میں شامل نہیں ہیں۔ نیا آرڈر شروع کرنے کے لیے دستاویز بھیجیں۔",
 		expiredAdded: "10 منٹ کوئی سرگرمی نہ ہونے پر پچھلا ڈرافٹ ختم ہو گیا۔ اس دستاویز سے نیا آرڈر شروع ہوا ہے۔",
 		pickup: "دکان کے کاؤنٹر سے وصول کریں۔",
@@ -230,11 +242,18 @@ const T = {
 		copies: (n) => `${n} کاپی`,
 		page: (p) => `صفحہ ${p}`, pages: (p) => `صفحات ${p}`, only: "صرف",
 		flip: (edge) => (edge === "short" ? "چھوٹے کنارے سے پلٹیں" : "لمبے کنارے سے پلٹیں"),
-		received: (one) =>
-			`${one ? "اس فائل" : "ان فائلوں"} کی پرنٹ سیٹنگز؟\n` +
+		received: (count) =>
+			`${count > 1 ? `ان ${count} فائلوں` : "اس فائل"} کی پرنٹ سیٹنگز؟\n` +
 			"ڈیفالٹ ہے *A4، بلیک اینڈ وائٹ، دونوں طرف*\n" +
 			"اپنی پرنٹ سیٹنگز لکھیں، یا ڈیفالٹ کے لیے *confirm* لکھیں۔",
 		done: "ٹھیک ہے ✅", yourOrder: "آپ کا آرڈر:",
+		settingsDone: (actions) => `ٹھیک ہے، ${actions.join("؛ ")} ✅`,
+		applied: (settings, target) => `${target} پر ${settings} لاگو کر دیا`,
+		allDocuments: "تمام دستاویزات", thisDocument: "اس دستاویز",
+		document: (n) => `دستاویز ${n}`,
+		pagesOf: (pages, document) => `${document} کے ${pages}`,
+		pagesUpdated: (target) => `${target} کے صفحات کا انتخاب تبدیل کر دیا`,
+		commentsAdded: "آپ کی پرنٹ ہدایات شامل کر دی ہیں",
 		total: (t) => `*کل: ${rupees(t)}*`,
 		confirmHint: "آرڈر کے لیے *confirm* لکھیں۔",
 		placed: (codeText, total) =>
@@ -435,6 +454,64 @@ function attributes(slot, t) {
 	];
 }
 
+// Describe the final settings on the requested pages, so later overrides and
+// clamped values (such as copies) cannot produce a misleading confirmation.
+function describeSettingsChanges(before, after, changes, t, commentAdded) {
+	const beforeSlots = before.map((file) => expand(file.runs));
+	const afterSlots = after.map((file) => expand(file.runs));
+	const requested = after.map(() => new Map());
+	const fields = ["pageType", "color", "sides", "duplex", "orientation", "pagesPerSheet", "copies"];
+	for (const change of changes) {
+		after.forEach((_, i) => {
+			if (change.files?.length && !change.files.includes(i + 1)) return;
+			const keys = fields.filter((key) => change[key] != null);
+			for (const page of pageIndexes(change.pages, afterSlots[i].length)) {
+				if (!requested[i].has(page)) requested[i].set(page, new Set());
+				for (const key of keys) requested[i].get(page).add(key);
+			}
+		});
+	}
+	const settings = new Map();
+	requested.forEach((pages, i) => {
+		for (const [page, keys] of pages) {
+			for (const attr of attributes(afterSlots[i][page], t)) {
+				if (!keys.has(attr.key) || !attr.label) continue;
+				const key = JSON.stringify([attr.key, attr.label]);
+				if (!settings.has(key)) settings.set(key, { label: attr.label, targets: new Map() });
+				const targets = settings.get(key).targets;
+				if (!targets.has(i)) targets.set(i, new Set());
+				targets.get(i).add(page + 1);
+			}
+		}
+	});
+	const scopeOf = (targets) => {
+		const whole = [...targets].every(([i, pages]) => pages.size === afterSlots[i].length);
+		if (whole && targets.size === after.length) return after.length > 1 ? t.allDocuments : t.thisDocument;
+		return [...targets].map(([i, pages]) => {
+			const document = after.length === 1 ? t.thisDocument : t.document(i + 1);
+			if (pages.size === afterSlots[i].length) return document;
+			const ordered = [...pages].sort((a, b) => a - b);
+			return t.pagesOf(ordered.length === 1 ? t.page(ordered[0]) : t.pages(rangesOf(ordered)), document);
+		}).join(", ");
+	};
+	const byScope = new Map();
+	for (const { label, targets } of settings.values()) {
+		const scope = scopeOf(targets);
+		if (!byScope.has(scope)) byScope.set(scope, []);
+		if (!byScope.get(scope).includes(label)) byScope.get(scope).push(label);
+	}
+	const actions = [...byScope].map(([scope, labels]) => t.applied(labels.join(", "), scope));
+	const pageChanges = new Map();
+	afterSlots.forEach((slots, i) => {
+		if (slots.some((slot, page) => slot.print !== beforeSlots[i][page].print)) {
+			pageChanges.set(i, new Set(slots.map((_, page) => page + 1)));
+		}
+	});
+	if (pageChanges.size) actions.push(t.pagesUpdated(scopeOf(pageChanges)));
+	if (commentAdded) actions.push(t.commentsAdded);
+	return actions.length ? t.settingsDone(actions) : t.kept;
+}
+
 const costText = (line) => `${line.item}: ${line.quantity} × ${rupees(line.rate)} = ${rupees(line.subtotal)}`;
 
 // One bullet per file, with the settings the customer changed from the
@@ -476,7 +553,7 @@ function describeOrder(entry, cost, t) {
 		return describeFile(file, groups, own, t);
 	});
 	const extras = (cost?.extra || []).map((e) => `• ${e.item}: ${rupees(e.subtotal)}`);
-	return [...blocks, ...extras].join("\n");
+	return [...blocks, ...extras].join("\n\n");
 }
 
 // ── The flow ──────────────────────────────────────────────────────────────────
@@ -535,14 +612,13 @@ function createChatFlow(core, api) {
 	function flush(shopId, customer) {
 		const key = keyOf(shopId, customer.number);
 		const entry = getEntry(key);
-		return entry?.batch?.length ? acknowledge(key, entry) : null;
+		return entry?.flow === FLOW && entry.batch?.length ? acknowledge(key, entry) : null;
 	}
 
-	// Asks for the print settings of the files just received (no need to echo
-	// their names back: the reply quotes the customer's last file).
+	// The prompt describes the whole draft, including earlier upload batches.
 	function acknowledge(key, entry) {
 		const t = textsFor(entry.language);
-		const reply = [entry.sessionExpired && t.expiredAdded, t.received((entry.batch || []).length <= 1)].filter(Boolean).join("\n\n");
+		const reply = [entry.sessionExpired && t.expiredAdded, t.received(entry.files.length), INSTRUCTIONS_HINT].filter(Boolean).join("\n\n");
 		setEntry(key, { ...remember(entry, null, reply), batch: [], sessionExpired: false });
 		return reply;
 	}
@@ -648,7 +724,7 @@ function createChatFlow(core, api) {
 		switch (intent) {
 			case "settings":
 				if (!changes.length && !comment) return reply(key, current, text, question || t.didntGet);
-				return changeSettings(shopId, key, current, text, changes);
+				return changeSettings(shopId, key, current, text, changes, !!comment);
 			case "price":
 				return showTotal(shopId, key, current, text, t.yourOrder);
 			case "confirm": {
@@ -686,7 +762,7 @@ function createChatFlow(core, api) {
 		return text;
 	}
 
-	async function changeSettings(shopId, key, entry, text, changes) {
+	async function changeSettings(shopId, key, entry, text, changes, commentAdded = false) {
 		const t = textsFor(entry.language);
 		const focusedFiles = changes.length ? entry.files.filter((_, i) => changes.some((change) => !change.files?.length || change.files.includes(i + 1))).map((file) => file.file) : entry.focusedFiles;
 		const next = { ...entry, files: applyChanges(entry.files, changes), awaiting: null, payment: null, cashPayment: false, paymentProofFile: null, pendingRemoval: false, focusedFiles };
@@ -695,7 +771,8 @@ function createChatFlow(core, api) {
 
 		const saved = await core.push(shopId, key, next, files);
 		if (!saved.ok) return reply(key, entry, text, t.updateFailed(saved.message));
-		return showTotal(shopId, key, saved.entry, text, t.done);
+		const heading = describeSettingsChanges(entry.files, saved.entry.files, changes, t, commentAdded);
+		return showTotal(shopId, key, saved.entry, text, heading);
 	}
 
 	// Prices the order and shows it; the next "confirm" (or yes) moves on to paying.

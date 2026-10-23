@@ -44,7 +44,7 @@ function createMenuFlow(core, api, jobs) {
 		return core.push(shopId, key, entry, draftFiles(entry));
 	}
 
-	async function homeMenu(shopId, customer, { greeting = false, canHandle = async () => true } = {}) {
+	async function homeMenu(shopId, customer, { canHandle = async () => true } = {}) {
 		const key = keyOf(shopId, customer.number);
 		let available;
 		try { available = await jobs?.menuAvailability(shopId, customer, canHandle); }
@@ -56,7 +56,6 @@ function createMenuFlow(core, api, jobs) {
 		const hasDraft = !!getEntry(key);
 		if (hasDraft) actions.push("settings");
 		core.mainMenuActions(key, actions);
-		if (greeting && available && !available.failed && !actions.length) return "";
 		const labels = { list: "List current jobs", cancel: "Cancel a job", settings: "Print settings" };
 		return withNavigation([
 			"*Main menu*",
@@ -93,7 +92,7 @@ function createMenuFlow(core, api, jobs) {
 		};
 	}
 
-	async function addFile(shopId, customer, file, name = file.name) {
+	async function addFile(shopId, customer, file, name = file.name, { morePending = false } = {}) {
 		const key = keyOf(shopId, customer.number);
 		core.mainMenuActions(key, null);
 		const { expired } = core.prepare(key);
@@ -108,11 +107,28 @@ function createMenuFlow(core, api, jobs) {
 		const entry = withoutPayment({
 			...previous, flow: FLOW, draftId: previous?.draftId ?? null,
 			customer, files, selected: files.length - 1,
+			batch: [...(previous?.batch || []), name],
+			sessionExpired: expired || previous?.sessionExpired,
 		});
 		const saved = await push(shopId, key, entry);
 		if (!saved.ok) return t.addFailed(name, saved.message);
 		console.log("[Drafts] " + customer.number + ": draft now has " + files.length + " file(s)");
-		return [expired && t.expiredAdded, menuReply(saved.entry, "✅ Added to your order")].filter(Boolean).join("\n\n");
+		if (morePending) return null;
+		return acknowledge(key, saved.entry);
+	}
+
+	function acknowledge(key, entry) {
+		const count = entry.files.length;
+		const intro = `Print settings for ${count > 1 ? `these ${count} files` : "this file"}?\n` +
+			"Default is *A4, black & white, double-sided*";
+		setEntry(key, { ...entry, batch: [], sessionExpired: false });
+		return [entry.sessionExpired && t.expiredAdded, intro, menuReply(entry)].filter(Boolean).join("\n\n");
+	}
+
+	function flush(shopId, customer) {
+		const key = keyOf(shopId, customer.number);
+		const entry = getEntry(key);
+		return entry?.flow === FLOW && entry.batch?.length ? acknowledge(key, entry) : null;
 	}
 
 	async function handleText(shopId, customer, text, { canHandle = async () => true } = {}) {
@@ -214,9 +230,9 @@ function createMenuFlow(core, api, jobs) {
 		if (!priced.ok || !Number.isFinite(priced.cost?.total) || priced.cost.total < 0) return t.priceFailed(priced.message);
 		const current = { ...priced.entry, awaiting: CONFIRM, total: priced.cost.total, payment: null, cashPayment: false };
 		setEntry(key, current);
-		const files = current.files.map((f, i) => num(i + 1) + " " + fileSummary(f)).join("\n");
+		const files = current.files.map((f, i) => num(i + 1) + " " + fileSummary(f)).join("\n\n");
 		return [
-			"*Your order* (" + plural(current.files.length, "file") + ")\n" + files,
+			"*Your order* (" + plural(current.files.length, "file") + ")\n\n" + files,
 			costLines(priced.cost),
 			t.confirmHint,
 		].join("\n\n");
@@ -304,6 +320,7 @@ function createMenuFlow(core, api, jobs) {
 
 	return {
 		addFile: async (...args) => withNavigation(await addFile(...args)),
+		flush: (...args) => withNavigation(flush(...args)),
 		handleText: async (...args) => withNavigation(await handleText(...args)),
 		homeMenu, jobAction, withNavigation,
 	};
