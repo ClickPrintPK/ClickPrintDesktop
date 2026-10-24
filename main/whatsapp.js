@@ -86,7 +86,7 @@ const _chatQueues = new Map();
 const _pendingMedia = new Map();
 // WhatsApp may deliver a multi-file send across several upsert events. Wait
 // for uploads to finish and a short quiet period before acknowledging them.
-const FILE_REPLY_DELAY_MS = 1500;
+const FILE_REPLY_DELAY_MS = 2500;
 const _fileReplies = new Map();
 
 // state: "idle" | "connecting" | "qr" | "open" | "reconnecting" | "logged_out"
